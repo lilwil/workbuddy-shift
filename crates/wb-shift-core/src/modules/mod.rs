@@ -4,6 +4,7 @@ pub mod auth_file;
 pub mod automation_sync;
 pub mod backup;
 pub mod checkin;
+pub mod client_data_root;
 pub mod codebuddy_cli;
 pub mod codebuddy_cn_ide;
 pub mod codebuddy_ide;

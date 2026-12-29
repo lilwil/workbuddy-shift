@@ -4,7 +4,12 @@ use super::sync::*;
 use super::*;
 
 /// 读取认证文件 JSON；不存在或解析失败返回 None。
+///
+/// 读之前先做一次客户端数据根探测（`client_data_root::refresh_cache`，60 秒节流）：
+/// 切号 / 保活 / 页头状态都会经过这里，保证「关进程之前」覆盖缓存已经落好——
+/// 切号流程一旦关掉客户端，探测就没有输入了（见 `client_data_root` 模块文档）。
 pub fn read_auth_file(variant: WbVariant) -> Option<Value> {
+    crate::modules::client_data_root::refresh_cache(variant);
     read_auth_file_at(&variant.auth_file_path())
 }
 

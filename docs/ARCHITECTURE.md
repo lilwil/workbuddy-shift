@@ -302,6 +302,7 @@ channel 由 `scripts/check-companion-contract.mjs` 校验。
 | `hook.sh`、`hook-backups/` | 限额 hook 脚本；安装前把客户端原配置备份到这里 |
 | `credit_usage_snapshots.json`、`official_usage_cache.json` | 积分 / 官方用量缓存 |
 | `workbuddy_exe.json`、`codebuddy_cn_app.json`、`codebuddy_ide_app.json` | 各客户端安装路径缓存 |
+| `client_data_root.json` | 客户端数据根覆盖缓存：`{cn|ai:{path,detectedAt}}`，从运行中客户端的 `--user-data-dir` 启动参数探测写入（见下文「客户端数据根覆盖」）；损坏 / 缺键按「无缓存」处理，下次探测成功整格重写 |
 | `desktop_preferences.json` | 桌面端本机偏好：`closeToTray`（默认 `false` = 关闭窗口即退出应用；开启后 ✕ 收进托盘常驻后台）。仅本机、不进设置包、不上云，WebUI 无对应业务 |
 | `codebuddy_ide.json`、`codebuddy_cn_ide.json`、`vscode_ext.json`、`jetbrains.json` | 各客户端当前账号 / 切换状态 |
 | `github_config.json`、`notifications.json`、`error.log` | 更新代理配置、提示存档（后台保活提醒按不可逆账号键去重）、前端错误日志 |
@@ -393,7 +394,7 @@ R13 的旧版导入（issue #58）只在 `session-links/` 下**新增**两份文
 
 | 客户端 | 读写的本机数据 |
 | --- | --- |
-| WorkBuddy 国内版 / 国际版 | 登录态：国内版优先 `~/.workbuddy/auth/workbuddy-desktop.info`（客户端 5.13.0 起迁移到此，迁移标记 `<name>.migrated`；新位置不存在时回落旧位置 `…/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info`），国际版**未适配**、恒用旧位置 `…/workbuddy-desktop-ai.info`；数据根 `~/.workbuddy` / `~/.workbuddy-ai`（会话正文 `projects/**/*.jsonl`、`workbuddy.db`、云端映射 `edge-sync-mapping*.db`、`logs/`） |
+| WorkBuddy 国内版 / 国际版 | 登录态：两档位同一判定——已迁移（`<data_root>/auth/<name>` 或 `<name>.migrated` 标记存在）优先 `<data_root>/auth/workbuddy-desktop.info` / `workbuddy-desktop-ai.info`（国内版 5.13.0 起迁移；国际版 2026-12-25 实证同样迁移），未迁移回落旧位置 `…/CodeBuddyExtension/Data/Public/auth/<name>`；数据根 `~/.workbuddy` / `~/.workbuddy-ai`（会话正文 `projects/**/*.jsonl`、`workbuddy.db`、云端映射 `edge-sync-mapping*.db`、`logs/`），迁移过的机器按「客户端数据根覆盖」解析 |
 | CodeBuddy CLI | `~/.codebuddy/settings.json`、会话与日志目录；轮换状态 `~/.codebuddy-rotate/state.json` |
 | CodeBuddy IDE（国内 / 国际） | 用户数据目录 `.../CodeBuddy CN` 或 `.../CodeBuddy` 下的 `User/globalStorage/state.vscdb`（Safe Storage secret），只读写登录态行 |
 | VS Code（官方版） | `User/globalStorage/state.vscdb` 中 CodeBuddy 扩展的 secret；写入前要求 VS Code 退出 |
@@ -525,6 +526,29 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
 `src-tauri/src/lib.rs` 的 `sandbox_dev_home()` 与 `config/paths.rs` 的 `dev_home_dir()`，使用说明见
 [`scripts/README.md`](../scripts/README.md)。
 
+### 客户端数据根覆盖
+
+国内版客户端 5.13 起支持把数据根迁到自定义目录（本机实测：Electron userData =
+`<数据根>\app`，登录态在 `<数据根>\auth\`，迁移标记 `<name>.migrated`）。国际版同样可能
+迁移（2026-12-25 实证：`WorkBuddyAI-app.exe` 与国内版共用迁移后的数据根）。迁移过的机器上
+`~/.workbuddy` 不再是客户端实际在用的数据根——只看默认位置会把新凭据写到客户端不读的
+旧位置，切号静默失效。因此 `WbVariant::data_root()`（登录态读写、会话、统计、限额等所有
+派生路径）按「环境变量 → 检测缓存 → 默认家目录」解析，实现集中在
+`crates/wb-shift-core/src/modules/client_data_root.rs`：
+
+1. `WB_SHIFT_CN_DATA_ROOT` / `WB_SHIFT_AI_DATA_ROOT`：用户显式指认，最权威；
+2. `<store_root>/client_data_root.json`：从**运行中**客户端进程的 `--user-data-dir` 启动参数
+   反推数据根（Windows：Toolhelp 快照 + 读 PEB 命令行，毫秒级、不起子进程），由
+   `client_data_root::refresh_cache` 在 `auth_file::read_auth_file` 入口探测并落盘
+   （60 秒节流，**按档位独立**——一档的探测不挡另一档的窗口）——切号流程会先关客户端再写凭据，所以探测必须挂在「客户端必然还在」的
+   读取入口上；客户端没在跑时保留旧缓存，**绝不写负缓存**（判错的代价是凭据写到客户端
+   不读的位置）；
+3. 都没有 → `~/.workbuddy` / `~/.workbuddy-ai`（`data_root_at`），与无覆盖机制时逐字一致。
+
+单测构建（`cfg(test)`）与沙箱（`WB_SHIFT_HOME` 非空，含 `tauri dev` 默认沙箱）一律跳过
+进程探测；沙箱里验证覆盖链路用环境变量显式指认。`data_root_at(home)` 保持纯函数语义，
+注入式调用（如 `token_stats` 的沙箱断言）不受覆盖影响。
+
 ## Tauri 2 权限与安全边界
 
 权限按**实际窗口**最小化，capability 文件在 `src-tauri/capabilities/`：
@@ -609,7 +633,7 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
 | `crates/wb-shift-core/src/modules/session/exec/write.rs` | 729 | 同步写入 | `classify_sync_body` 的三态（Ours / PreSync / PartialAppend）与 `apply_sync_body` 的 append/整写分支、`restore_sync_backup_body` 的截断恢复必须共用同一组长度与摘要判据：判成 PartialAppend 后写错位置就是半截正文，拆开会让「分类」与「写入」对同一现场给出不同答案。Q1 还在本文件挂了 `#[cfg(test)] q1_crash_pause` 三个注入点，测试与生产判据必须同文件才能证明注入点就在真实写入序列上。 | 下一轮把 `append_sync_tail` / `durable_copy_from_backup` 抽到 `session/exec/write/apply.rs`，`classify_sync_body` 与恢复入口留在本文件。 |
 | `crates/wb-shift-core/src/modules/session/tests/q1.rs` | 593 | 测试（大文件/崩溃注入） | Q1 的 1.98 GB P0/P1 基准、父进程拉起子进程的三点真实 kill（`before-seek` / `mid-tail` / `after-sync-all`）与逐行改写 parity 共用同一套 `Env` / 夹具造数与 `WB_SHIFT_Q1_*` 环境变量；拆开会让「基准用的写入路径」与「崩溃注入用的写入路径」分叉，而本轮正是靠两者同文件才发现 `tail_hasher` 未启动。影响仅测试，不改变生产行为。 | 下一轮按「parity / crash / bench」三组拆到 `session/tests/q1/{parity,crash,bench}.rs`，共享夹具先抽 `session/tests/q1/support.rs`。 |
 | `crates/wb-shift-core/src/modules/checkin/tests/window.rs` | 702 | 测试 | 签到的时间窗口、到点口径（跨日补签 / 只看今日 / 窗口外限量补签）与周期延迟三组规则互为前提，用例集中放置便于对照口径差异。 | 测试继续膨胀时按「窗口解析」「到点判定」「周期延迟」三组拆文件。 |
-| `crates/wb-shift-core/src/modules/variant.rs` | 1126 | 单一来源 | 档位（国内/国际）规则与路径的单一来源，刻意集中；拆开会让同一规则出现多个入口。issue #232 后「`domain` 能否判定档位」也在这里收口：`workbuddy.ai` 与 `codebuddy.ai` 的 apex / 子域都算国际版（导入第三方号池时 `domain` 是唯一线索），判据与用例必须同处一个文件才不会被复制成两份口径。R7-01 把「运行名」与「安装名」拆成两套口径（切号只认运行名、安装探测只认安装名）后 768→826；R13 T1.4 把**面向用户的档位中文标签**也收口成 `label()`（`oauth` 与 `relogin` 原先各写一份 match，同一句话可能在 Tauri 与 WebUI 里叫法不同）后 826→839，`as_str()`（持久化/接口取值）与 `label()`（给人看的话）分工写在方法注释里。issue #82 增加 `linux_process_exe_name()`（`workbuddy` / `workbuddy-ai` 精确可执行文件名）后 839→853，原 `linux_process_pattern()` 子串匹配降为遗留、不再进入进程识别路径。本轮为国内版 5.13 登录态迁移补上「旧位置 / 新位置（`<data_root>/auth`）/ 写回候选集」三组判据与四个用例（853→990）。合并后复核收紧写回判据：迁移判据改为「新文件 / `.migrated` 标记 / 新目录」三条任一成立，并删掉「两份都不存在就两份都写」的分支——那条分支会在旧版客户端机器上建出新目录，使下一次切号被误判为已迁移、只写新位置，老版本从第二次起静默失效；同时不把「同名目录存在」当迁移判据，避免误判（990→1066）。国际版 5.13.4 同样把登录态迁到 `<data_root>/auth/` 后，判别据扩展到两档位并补对应三平台单测（1067→1116）。补 `legacy_public_auth_dir()`（旧登录态目录，供 IDE 扩展宿主登录态文件定位复用）后 1116→1126。 | 保持单文件；新增档位时只在这里扩展。 |
+| `crates/wb-shift-core/src/modules/variant.rs` | 1171 | 单一来源 | 档位（国内/国际）规则与路径的单一来源，刻意集中；拆开会让同一规则出现多个入口。issue #232 后「`domain` 能否判定档位」也在这里收口：`workbuddy.ai` 与 `codebuddy.ai` 的 apex / 子域都算国际版（导入第三方号池时 `domain` 是唯一线索），判据与用例必须同处一个文件才不会被复制成两份口径。R7-01 把「运行名」与「安装名」拆成两套口径（切号只认运行名、安装探测只认安装名）后 768→826；R13 T1.4 把**面向用户的档位中文标签**也收口成 `label()`（`oauth` 与 `relogin` 原先各写一份 match，同一句话可能在 Tauri 与 WebUI 里叫法不同）后 826→839，`as_str()`（持久化/接口取值）与 `label()`（给人看的话）分工写在方法注释里。issue #82 增加 `linux_process_exe_name()`（`workbuddy` / `workbuddy-ai` 精确可执行文件名）后 839→853，原 `linux_process_pattern()` 子串匹配降为遗留、不再进入进程识别路径。本轮为国内版 5.13 登录态迁移补上「旧位置 / 新位置（`<data_root>/auth`）/ 写回候选集」三组判据与四个用例（853→990）。合并后复核收紧写回判据：迁移判据改为「新文件 / `.migrated` 标记 / 新目录」三条任一成立，并删掉「两份都不存在就两份都写」的分支——那条分支会在旧版客户端机器上建出新目录，使下一次切号被误判为已迁移、只写新位置，老版本从第二次起静默失效；同时不把「同名目录存在」当迁移判据，避免误判（990→1066）。2026-12-22 数据根覆盖（本地）：国内版客户端支持把数据根迁到自定义目录（Electron userData = `<数据根>\app`），`data_root()` / 登录态读写改为覆盖感知（环境变量 → `client_data_root` 检测缓存 → 默认家目录，见「客户端数据根覆盖」小节），新增 `_in` 系列与 `effective_data_root`，`_at` 系列降为单测锚点（1065→1102）。2026-12-25 国际版迁移（官方 #152/#141 与本地修复同源合入）：`WorkBuddyAI-app.exe` 补进进程映像名（运行判定/切号关进程/数据根探测对国际版生效），登录态迁移判定两档位共用同一套判据并补三平台用例；新增 `legacy_public_auth_dir()`（旧登录态目录，供 IDE 扩展宿主登录态文件定位复用）；`_at` 系列保持单测锚点、生产走覆盖感知 `_in`（1102→1171）。 | 保持单文件；新增档位时只在这里扩展。 |
 | `crates/wb-shift-core/src/modules/session_link/tests/sync_decision.rs` | 755 | 测试 | 同步判定测试分组（含「只差末条归一签名算一致」的五条纯函数用例）。 | 保留。 |
 | `crates/companion-core/tests/custom.rs` | 541 | 测试 | 自定义集成集成测试，整体随上游迁移。 | 保留。 |
 | `crates/wb-shift-core/src/modules/session/copy/migrate.rs` | 659 | 会话迁移 | issue #59 的主动迁移：资格判定（同档 / `transport=local` 逐字可读 / 行仍归源账号 / 正文严格可读 / 空间不与他人共享 / 无未完成同源操作）、单事务改归属（`UPDATE ... WHERE id AND user_id`，受影响行数必须为 1）、关联组改写（源成员 supersede、目标成员 active）与中断恢复共用同一批常量与判定函数。判定与执行必须读同一份代码，否则会出现「预览说能迁、执行却拒绝」；恢复口径（只看会话行归属）也只能与写入口径同文件对照。文件头部有完整的不变量说明（正文/附件/账本原地不动，唯一写入是一个 SQLite 事务）。 | 下一轮把「资格判定 + 原因码」（`MigrationCheck` / `transport_of` / `space_shared_with_others` / 各 `MIGRATE_*` 常量）抽到 `copy/migrate_check.rs`，本文件只留执行、关联改写与恢复。 |

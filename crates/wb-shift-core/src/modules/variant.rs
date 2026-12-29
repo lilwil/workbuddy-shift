@@ -46,13 +46,18 @@ const AI_WINDOWS_IMAGES: [&str; 1] = ["WorkBuddyAI"];
 /// `tasklist /FI "IMAGENAME eq WorkBuddy.exe"` 为空集）。只认安装名会让
 /// 「运行中」判定全线失灵（页头、切号关进程、会话复制门禁、存储清理锁、诊断、托盘）。
 ///
+/// 国际版 2026-12-25 本机实证：持续运行的是 `WorkBuddyAI-app.exe`（6 个进程全部
+/// `-app`），与国内版同构；`WorkBuddyAI` 启动器只出现在安装/启动阶段。加入
+/// `-app` 形态后，「运行中」判定、切号关进程、数据根探测三条路径才对国际版生效。
+///
 /// 只做**精确等价**匹配，不得改成前缀/子串：本机同时存在 `workbuddy-cu`、
 /// `workbuddy-cua`（computer-use 插件）与 `workbuddy-shift-desktop`（本工具），
 /// 模糊匹配会把它们当成客户端。
 ///
 /// 国际版同样由启动器 `WorkBuddyAI.exe` 拉起 `versions\<ver>\WorkBuddyAI-app.exe`
-/// （2026-12-23 Windows 测试机安装 WorkBuddy AI 5.12.5 实测：运行中进程全部是 `WorkBuddyAI-app.exe`，
-/// `WorkBuddyAI.exe` 进程为空集）。
+/// （2026-12-23 Windows 测试机安装 WorkBuddy AI 5.12.5 实测：运行中进程全部是
+/// `WorkBuddyAI-app.exe`，`WorkBuddyAI.exe` 进程为空集；2026-12-25 本机 5.13.4
+/// 复测一致）。
 const CN_WINDOWS_PROCESS_IMAGES: [&str; 2] = ["WorkBuddy", "WorkBuddy-app"];
 const AI_WINDOWS_PROCESS_IMAGES: [&str; 2] = ["WorkBuddyAI", "WorkBuddyAI-app"];
 
@@ -308,15 +313,26 @@ impl WbVariant {
     /// `<name>.migrated`），此后**不再读旧位置**：写旧位置切号无效，读旧位置得到的
     /// 「当前账号」也与客户端不一致（CN 5.13 于 2026-12-10、AI 5.13.4 于 2026-12-25
     /// 实测）。因此两档位都按客户端留下的迁移痕迹选择新位置；尚未迁移的老客户端保持
-    /// 旧位置。
+    /// 旧位置。`data_root` 按「环境变量 → 检测缓存 → 默认家目录」覆盖解析（见
+    /// [`Self::effective_data_root`]）：数据根本身被迁到自定义目录的机器上，必须拿到
+    /// 客户端实际在用的根，否则迁移判据看的是错的位置（2026-12-22 本地实证）。
     pub fn auth_file_path(self) -> PathBuf {
-        self.auth_file_path_at(&home_dir(), HostOs::current())
+        let home = home_dir();
+        self.auth_file_path_in(&home, HostOs::current(), &self.effective_data_root(&home))
     }
 
+    /// 生产路径已改走 [`Self::auth_file_path_in`]；本函数是默认根口径的单测锚点。
+    #[cfg(test)]
     fn auth_file_path_at(self, home: &Path, os: HostOs) -> PathBuf {
+        self.auth_file_path_in(home, os, &self.data_root_at(home))
+    }
+
+    /// `data_root` 由调用方给出：生产路径传覆盖感知根（见 [`Self::effective_data_root`]），
+    /// 单测传注入家目录下的默认根。两档位共用同一判定（见 [`Self::auth_file_path`] 文档）。
+    fn auth_file_path_in(self, home: &Path, os: HostOs, data_root: &Path) -> PathBuf {
         let legacy = self.legacy_auth_file_path_at(home, os);
-        if self.is_migrated_auth_layout_at(home, os) {
-            self.migrated_auth_file_path_at(home)
+        if self.is_migrated_auth_layout_in(home, os, data_root) {
+            data_root.join("auth").join(self.auth_file_name())
         } else {
             legacy
         }
@@ -333,8 +349,8 @@ impl WbVariant {
     /// 其它组件使用，一个同名 `auth/` 目录不足以证明客户端已迁移；而误判的代价是
     /// 老版本客户端从此被写到它不读的位置，切号静默失效。宁可漏判时不写新位置，
     /// 也不要错判时写坏老用户的切号。
-    fn is_migrated_auth_layout_at(self, home: &Path, os: HostOs) -> bool {
-        let migrated = self.migrated_auth_file_path_at(home);
+    fn is_migrated_auth_layout_in(self, home: &Path, os: HostOs, data_root: &Path) -> bool {
+        let migrated = data_root.join("auth").join(self.auth_file_name());
         if migrated.exists() {
             return true;
         }
@@ -369,7 +385,9 @@ impl WbVariant {
             .join("auth")
     }
 
-    /// 5.13 迁移后的新位置：客户端数据根下的 `auth/<name>`。
+    /// 5.13 迁移后的新位置：客户端数据根下的 `auth/<name>`（默认根口径，单测用；
+    /// 生产路径在 `auth_file_path_in` / `auth_file_write_targets_in` 里按覆盖感知根拼）。
+    #[cfg(test)]
     fn migrated_auth_file_path_at(self, home: &Path) -> PathBuf {
         self.data_root_at(home)
             .join("auth")
@@ -385,15 +403,24 @@ impl WbVariant {
     /// 顺手建出新目录，下一次切号就会被误判成「已迁移」而只写新位置，于是从第二次切号
     /// 起静默失效。因此不存在「两份都写」的分支。
     pub fn auth_file_write_targets(self) -> Vec<PathBuf> {
-        self.auth_file_write_targets_at(&home_dir(), HostOs::current())
+        let home = home_dir();
+        self.auth_file_write_targets_in(&home, HostOs::current(), &self.effective_data_root(&home))
     }
 
+    /// 生产路径已改走 [`Self::auth_file_write_targets_in`]；单测锚点。
+    #[cfg(test)]
     fn auth_file_write_targets_at(self, home: &Path, os: HostOs) -> Vec<PathBuf> {
+        self.auth_file_write_targets_in(home, os, &self.data_root_at(home))
+    }
+
+    /// `data_root` 由调用方给出：生产路径传覆盖感知根，单测传注入家目录下的默认根。
+    fn auth_file_write_targets_in(self, home: &Path, os: HostOs, data_root: &Path) -> Vec<PathBuf> {
         let legacy = self.legacy_auth_file_path_at(home, os);
-        if !self.is_migrated_auth_layout_at(home, os) {
-            return vec![legacy];
+        if self.is_migrated_auth_layout_in(home, os, data_root) {
+            vec![data_root.join("auth").join(self.auth_file_name())]
+        } else {
+            vec![legacy]
         }
-        vec![self.migrated_auth_file_path_at(home)]
     }
 
     /// 登录态文件名。
@@ -410,16 +437,28 @@ impl WbVariant {
         format!("{stem}.{ts}.info")
     }
 
-    /// 客户端数据根。
+    /// 客户端数据根（**覆盖感知**）。
+    ///
+    /// 解析顺序：环境变量 → 检测缓存 → 默认家目录，见
+    /// `client_data_root` 模块文档。客户端 5.13 支持把数据根迁到自定义目录，
+    /// 迁移过的机器上这里必须返回**客户端实际在用的**数据根，否则切号写回、
+    /// 会话 / 统计都会打到旧位置。
     pub fn data_root(self) -> PathBuf {
-        self.data_root_at(&home_dir())
+        let home = home_dir();
+        self.effective_data_root(&home)
     }
 
-    /// 客户端数据根（家目录由调用方注入）。
+    /// [`Self::data_root`] 的注入式实现（含覆盖链，见 `client_data_root::resolve_for`）。
+    fn effective_data_root(self, home: &Path) -> PathBuf {
+        crate::modules::client_data_root::resolve_for(self, home)
+    }
+
+    /// 客户端数据根的**默认**位置（家目录由调用方注入，不做任何覆盖解析）。
     ///
     /// 与 [`Self::data_root`] 分开是为了让「数据根怎么算」能脱离环境变量单测：统计等
     /// 模块注入一个临时家目录后，可以断言结果全部落在注入的目录下，而不是真的去读
-    /// 用户家目录（见 `token_stats::stats_roots_at` 的沙箱断言）。
+    /// 用户家目录（见 `token_stats::stats_roots_at` 的沙箱断言）。需要覆盖感知根时用
+    /// [`Self::data_root`] / [`Self::effective_data_root`]。
     pub fn data_root_at(self, home: &Path) -> PathBuf {
         home.join(match self {
             Self::Cn => CN_DATA_ROOT,
@@ -953,9 +992,15 @@ mod tests {
 
     #[test]
     fn data_root_and_cache_keys_are_distinguishable() {
-        assert!(WbVariant::Cn.data_root().ends_with(CN_DATA_ROOT));
-        assert!(WbVariant::Ai.data_root().ends_with(AI_DATA_ROOT));
-        assert_ne!(WbVariant::Cn.data_root(), WbVariant::Ai.data_root());
+        // data_root() 是覆盖感知的（环境变量 / 检测缓存可能改写结果），不能用字面量
+        // 断言；默认位置的拼接契约断言注入式 data_root_at。
+        let home = Path::new("h");
+        assert!(WbVariant::Cn.data_root_at(home).ends_with(CN_DATA_ROOT));
+        assert!(WbVariant::Ai.data_root_at(home).ends_with(AI_DATA_ROOT));
+        assert_ne!(
+            WbVariant::Cn.data_root_at(home),
+            WbVariant::Ai.data_root_at(home)
+        );
         assert_eq!(WbVariant::Cn.exe_cache_key(), "cn");
         assert_eq!(WbVariant::Ai.exe_cache_key(), "ai");
     }
@@ -973,7 +1018,7 @@ mod tests {
         assert_eq!(
             WbVariant::Ai.windows_process_image_names(),
             ["WorkBuddyAI", "WorkBuddyAI-app"].as_slice(),
-            "国际版 5.12.5 实测运行进程为 WorkBuddyAI-app.exe"
+            "国际版 5.12.5 实测运行进程为 WorkBuddyAI-app.exe（2026-12-25 本机 5.13.4 复测一致）"
         );
         // 安装名保持启动器：`launch_workbuddy` 的 [0]、注册表 probe、默认路径都靠它。
         assert_eq!(
