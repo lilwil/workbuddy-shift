@@ -283,7 +283,7 @@ pub fn ensure_snapshot_is_current(
 pub fn write_back_credentials(acc: &Value, variant: WbVariant) -> Result<(), String> {
     let targets = variant.auth_file_write_targets();
     // 诊断：用户报「切号成功但客户端还是旧账号」时，这一行能直接回答写到了哪个位置。
-    // 5.13 迁移后的机器应当只有 `<data_root>/auth/<name>` 一份。
+    // 5.13 迁移后的机器应当只有 `<data_root>/auth/<name>` 一份；5.14 双根机器会有两份。
     eprintln!(
         "[auth] write_back: variant={} targets={:?}",
         variant.as_str(),
@@ -292,6 +292,40 @@ pub fn write_back_credentials(acc: &Value, variant: WbVariant) -> Result<(), Str
     write_back_credentials_to_paths_at(acc, &targets, &store_dir(), || {
         account_identity(acc).and_then(|identity| crate::modules::account::find_account(&identity))
     })
+}
+
+/// 把主根已生效的登录态逐字复制到**任务子系统数据根**（幂等：内容一致即跳过）。
+///
+/// 客户端 5.14 双根架构：主登录态在默认根，任务/AI 子系统按官方「存储路径」设置在
+/// 另一个根跑，两根各有独立 auth——不同步时任务列表停留在旧账号（2026-12-30 实测）。
+/// 只覆盖**已存在**登录态文件的根（绝不新建 auth 目录）；同步失败只记日志不阻断。
+/// 由 `switch/identity_check` 在观察到运行中客户端的附加根后调用。
+pub(crate) fn copy_primary_auth_to(variant: WbVariant, root: &Path) {
+    let primary = variant.auth_file_path();
+    let Some(name) = primary.file_name() else {
+        return;
+    };
+    let candidate = root.join("auth").join(name);
+    if candidate == primary || !candidate.is_file() {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(&primary) else {
+        return;
+    };
+    if std::fs::read_to_string(&candidate).is_ok_and(|existing| existing == text) {
+        return;
+    }
+    if let Err(error) = std::fs::write(&candidate, &text) {
+        eprintln!(
+            "[auth] 同步任务子系统数据根失败（{}）：{error}",
+            candidate.display()
+        );
+    } else {
+        eprintln!(
+            "[auth] 已同步登录态到任务子系统数据根：{}",
+            candidate.display()
+        );
+    }
 }
 
 /// 账号的稳定身份（`id` 优先，历史数据回退 `uid`）——用于锁内重读同一条账号库记录。

@@ -263,7 +263,7 @@
         acc
     }
 
-    /// 已记录的刷新时刻必须原样保留（两种历史结构都要认），无记录时写 0。
+    /// 已记录的刷新时刻必须原样保留（两种历史结构都要认）；无记录时回退导出锚点。
     #[test]
     fn export_keeps_recorded_last_refresh_time_instead_of_export_clock() {
         let recorded = 1_789_603_905_533_i64;
@@ -284,8 +284,15 @@
             );
         }
 
+        // 无记录时写导出锚点（不再是 0）：写 0 会让客户端按
+        // `lastRefreshTime + expiresIn*1000` 把过期算成 1970 年（见 build_auth_obj）。
+        let before = now_ms();
         let auth = build_auth_obj(&export_fixture(json!({}), None));
-        assert_eq!(auth["lastRefreshTime"], json!(0));
+        let written = auth["lastRefreshTime"].as_i64().unwrap_or(0);
+        assert!(
+            written >= before && written <= now_ms(),
+            "无记录时必须写导出锚点（{before} 之后），实际 {written}"
+        );
     }
 
     /// 账号库 `refreshedAt` 与已记录值取最大：谁更新用谁。
@@ -356,9 +363,10 @@
         assert_eq!(build_auth_obj(&acc)["lastRefreshTime"], json!(expected_s));
     }
 
-    /// 非法 / 非正数 / 未来时间一律按未知写 0（不能用导出时刻兜底）。
+    /// 非法 / 非正数 / 未来时间一律按「未知」处理：回退导出锚点（不能写 0——写 0 会让
+    /// 客户端算出 1970 年过期，见 build_auth_obj；也不能用未来值冒充刷新时刻）。
     #[test]
-    fn export_writes_zero_for_unknown_invalid_or_future_refresh_time() {
+    fn export_falls_back_to_export_anchor_for_unknown_invalid_or_future_refresh_time() {
         let now = now_ms();
         for auth_raw in [
             json!({}),
@@ -370,17 +378,55 @@
             json!({"auth": {"lastRefreshTime": now + 86_400_000}}),
         ] {
             let auth = build_auth_obj(&export_fixture(auth_raw.clone(), None));
-            assert_eq!(
-                auth["lastRefreshTime"],
-                json!(0),
-                "非法/未来时间必须写 0: {auth_raw}"
+            let written = auth["lastRefreshTime"].as_i64().unwrap_or(0);
+            assert!(
+                written >= now && written <= now_ms(),
+                "非法/未来时间必须回退导出锚点: {auth_raw} → {written}"
             );
         }
 
         // `refreshedAt` 是未来时同样不能兜底成其它值。
         let mut acc = export_fixture(json!({}), None);
         acc["refreshedAt"] = json!(now + 60_000);
-        assert_eq!(build_auth_obj(&acc)["lastRefreshTime"], json!(0));
+        let written = build_auth_obj(&acc)["lastRefreshTime"]
+            .as_i64()
+            .unwrap_or(0);
+        assert!(written >= now && written <= now_ms());
+    }
+
+    /// 登录态 `auth.domain` 必须规范成客户端自己的产品域：CodeBuddy 扩展导入的
+    /// `www.codebuddy.{cn,ai}` 在写回时分别转成 `www.workbuddy.{cn,ai}`；企业自建域
+    /// 原样透传；空域按档位补默认域。客户端从不写 codebuddy 域（2026-12-29 实证），
+    /// 域对不上会让会话/entry 绑定失效（切号后任务列表为空的形状偏差之一）。
+    #[test]
+    fn export_normalizes_domain_to_client_product_domain() {
+        for (variant, imported, expected) in [
+            (WbVariant::Cn, "www.codebuddy.cn", "www.workbuddy.cn"),
+            (WbVariant::Cn, "codebuddy.cn", "www.workbuddy.cn"),
+            (WbVariant::Cn, "www.workbuddy.cn", "www.workbuddy.cn"),
+            (WbVariant::Ai, "www.codebuddy.ai", "www.workbuddy.ai"),
+            (WbVariant::Ai, "codebuddy.ai", "www.workbuddy.ai"),
+            (WbVariant::Ai, "www.workbuddy.ai", "www.workbuddy.ai"),
+            (WbVariant::Cn, "", "www.workbuddy.cn"),
+            (WbVariant::Ai, "", "www.workbuddy.ai"),
+            // 企业自建域透传，两个档位都一样。
+            (WbVariant::Cn, "sso.example.com", "sso.example.com"),
+            (WbVariant::Ai, "sso.example.com", "sso.example.com"),
+        ] {
+            let acc = export_fixture(
+                json!({"auth": {"domain": imported, "accessToken": "at"}}),
+                None,
+            );
+            // from_account 的档位判定依赖显式 variant 字段，补上以免域名兜底干扰。
+            let mut acc = acc;
+            acc["variant"] = json!(variant.as_str());
+            let auth = build_auth_obj(&acc);
+            assert_eq!(
+                auth["domain"],
+                json!(expected),
+                "variant={variant:?} 导入域={imported:?}"
+            );
+        }
     }
 
     /// 加密信封必须原样写回，同时照常回填真实刷新时刻。

@@ -260,7 +260,8 @@ INFO: No tasks are running which match the specified criteria.
     }
 
     /// 国内版真正运行的是 `versions\<ver>\WorkBuddy-app.exe`：进程行必须认它，
-    /// 但档位之间仍严格隔离。
+    /// 但档位之间仍严格隔离。国际版同构（2026-12-25 实测 `WorkBuddyAI-app.exe`
+    /// 持续运行，与国内版 `-app` 形态一致）。
     #[test]
     fn running_process_rows_accept_cn_versioned_app_and_stay_variant_scoped() {
         let stdout = "\

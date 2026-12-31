@@ -241,9 +241,61 @@ pub fn switch_account_with_tasks(
     let mut sync_report: Option<Value> = None;
     let mut archive_report: Option<Value> = None;
     let mut recovery_report: Option<Value> = None;
+    // 客户端 5.14 双根架构：任务/AI 子系统按官方「存储路径」设置在另一个数据根跑
+    // （运行中进程命令行才带 `--user-data-dir`）。趁客户端还开着记录子系统根——
+    // 凭据写回后、客户端启动**前**同步这些根，子系统冷启动直接读新会话；启动后
+    // 再同步为时已晚（子系统已用旧会话渲染，2026-12-30 实测）。
+    let mut extra_subsystem_roots: Vec<PathBuf> = Vec::new();
     if restart {
+        // 运行中观察 ∪ 上次记忆（客户端可能已不在跑或子进程已回归主根）。
+        let primary_root_for_scan = variant
+            .auth_file_path()
+            .parent()
+            .and_then(|auth_dir| auth_dir.parent())
+            .map(PathBuf::from);
+        if let Some(primary_root) = primary_root_for_scan.as_ref() {
+            let observed = crate::modules::client_data_root::extra_auth_roots_from_running(
+                variant,
+                primary_root,
+            );
+            crate::modules::client_data_root::remember_extra_roots(variant, &observed);
+            let mut roots = observed;
+            for root in crate::modules::client_data_root::known_extra_roots(variant) {
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
+            extra_subsystem_roots = roots;
+        }
+        // 把官方存储设置（defaultWorkspacePath）合并回默认根 app-config：客户端启动
+        // 读的就是这份文件，缺键会让它摇摆回默认根、读到空任务快照（2026-12-31 实测）。
+        // 必须在 close 之前完成——此后所有 auth_file_path 都按新根解析。
+        crate::modules::client_data_root::adopt_workspace_setting(
+            variant,
+            &crate::modules::config::home_dir(),
+            &extra_subsystem_roots,
+        );
         progress("正在关闭 WorkBuddy…");
         close_workbuddy(variant, 20)?;
+        // 关进程确认退出后再沉降一小段：客户端（Electron）退出路径仍在异步收尾写盘，
+        // 立刻覆盖凭据可能撞上它的尾部回写。固定 800ms，代价可忽略。
+        const CLIENT_SETTLE_AFTER_CLOSE: std::time::Duration =
+            std::time::Duration::from_millis(800);
+        std::thread::sleep(CLIENT_SETTLE_AFTER_CLOSE);
+        // 强杀必然残留单实例锁文件（被杀实例根下的 0B `app\lockfile`）：客户端下次
+        // 启动检测到它就认定已有实例在跑——回退数据根或直接退出。清掉主根与子系统
+        // 根的锁（见 clear_client_lockfiles 文档）。
+        {
+            let mut lock_roots = extra_subsystem_roots.clone();
+            if let Some(primary_root) = variant
+                .auth_file_path()
+                .parent()
+                .and_then(|auth_dir| auth_dir.parent())
+            {
+                lock_roots.push(primary_root.to_path_buf());
+            }
+            crate::modules::client_data_root::clear_client_lockfiles(&lock_roots);
+        }
         // 关进程后先恢复未完成的会话写入：恢复成功或复制侧可安全延后重试的失败
         // 不阻断切换；同步仍未完成、拿不到锁或中间产物异常则暂停启动（design §4 / §5）。
         let recovery = match session::recover_pending_session_operations(variant) {
@@ -550,6 +602,24 @@ pub fn switch_account_with_tasks(
         }
     }
     if restart {
+        // 子系统根（切号开始时趁客户端在跑记录 ∪ 上次记忆）在启动**前**同步：
+        // ① 登录态（auth）与主根一致；② 目标账号的账号数据目录（任务列表快照等）
+        // 从旧根恢复到主根——客户端在主根启动时会写空快照，没有这一步就是
+        // 「暂无任务」（2026-12-31 实测）。
+        for root in &extra_subsystem_roots {
+            auth_file::copy_primary_auth_to(variant, root);
+        }
+        if let Some(primary_root) = variant
+            .auth_file_path()
+            .parent()
+            .and_then(|auth_dir| auth_dir.parent())
+        {
+            crate::modules::client_data_root::sync_account_data_from_extra_roots(
+                &target_uid,
+                primary_root,
+                &extra_subsystem_roots,
+            );
+        }
         progress("正在启动 WorkBuddy…");
         launch_workbuddy(variant, Some(&progress))?;
     }

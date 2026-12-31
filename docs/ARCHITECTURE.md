@@ -302,6 +302,7 @@ channel 由 `scripts/check-companion-contract.mjs` 校验。
 | `hook.sh`、`hook-backups/` | 限额 hook 脚本；安装前把客户端原配置备份到这里 |
 | `credit_usage_snapshots.json`、`official_usage_cache.json` | 积分 / 官方用量缓存 |
 | `workbuddy_exe.json`、`codebuddy_cn_app.json`、`codebuddy_ide_app.json` | 各客户端安装路径缓存 |
+| `client_data_root.json` | 客户端数据根覆盖缓存：`{cn|ai:{path,detectedAt}}`，从运行中客户端的 `--user-data-dir` 启动参数探测写入（见下文「客户端数据根覆盖」）；损坏 / 缺键按「无缓存」处理，下次探测成功整格重写 |
 | `desktop_preferences.json` | 桌面端本机偏好：`closeToTray`（默认 `false` = 关闭窗口即退出应用；开启后 ✕ 收进托盘常驻后台）。仅本机、不进设置包、不上云，WebUI 无对应业务 |
 | `codebuddy_ide.json`、`codebuddy_cn_ide.json`、`vscode_ext.json`、`jetbrains.json` | 各客户端当前账号 / 切换状态 |
 | `github_config.json`、`notifications.json`、`error.log` | 更新代理配置、提示存档（后台保活提醒按不可逆账号键去重）、前端错误日志 |
@@ -393,7 +394,7 @@ R13 的旧版导入（issue #58）只在 `session-links/` 下**新增**两份文
 
 | 客户端 | 读写的本机数据 |
 | --- | --- |
-| WorkBuddy 国内版 / 国际版 | 登录态：国内版优先 `~/.workbuddy/auth/workbuddy-desktop.info`（客户端 5.13.0 起迁移到此，迁移标记 `<name>.migrated`；新位置不存在时回落旧位置 `…/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info`），国际版**未适配**、恒用旧位置 `…/workbuddy-desktop-ai.info`；数据根 `~/.workbuddy` / `~/.workbuddy-ai`（会话正文 `projects/**/*.jsonl`、`workbuddy.db`、云端映射 `edge-sync-mapping*.db`、`logs/`） |
+| WorkBuddy 国内版 / 国际版 | 登录态：两档位同一判定——已迁移（`<data_root>/auth/<name>` 或 `<name>.migrated` 标记存在）优先 `<data_root>/auth/workbuddy-desktop.info` / `workbuddy-desktop-ai.info`（国内版 5.13.0 起迁移；国际版 2026-12-25 实证同样迁移），未迁移回落旧位置 `…/CodeBuddyExtension/Data/Public/auth/<name>`；数据根 `~/.workbuddy` / `~/.workbuddy-ai`（会话正文 `projects/**/*.jsonl`、`workbuddy.db`、云端映射 `edge-sync-mapping*.db`、`logs/`），迁移过的机器按「客户端数据根覆盖」解析 |
 | CodeBuddy CLI | `~/.codebuddy/settings.json`、会话与日志目录；轮换状态 `~/.codebuddy-rotate/state.json` |
 | CodeBuddy IDE（国内 / 国际） | 用户数据目录 `.../CodeBuddy CN` 或 `.../CodeBuddy` 下的 `User/globalStorage/state.vscdb`（Safe Storage secret），只读写登录态行 |
 | VS Code（官方版） | `User/globalStorage/state.vscdb` 中 CodeBuddy 扩展的 secret；写入前要求 VS Code 退出 |
@@ -525,6 +526,39 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
 `src-tauri/src/lib.rs` 的 `sandbox_dev_home()` 与 `config/paths.rs` 的 `dev_home_dir()`，使用说明见
 [`scripts/README.md`](../scripts/README.md)。
 
+### 客户端数据根覆盖
+
+国内版客户端 5.13 起支持把数据根迁到自定义目录（本机实测：Electron userData =
+`<数据根>\app`，登录态在 `<数据根>\auth\`，迁移标记 `<name>.migrated`）。国际版同样可能
+迁移（2026-12-25 实证：`WorkBuddyAI-app.exe` 与国内版共用迁移后的数据根）。迁移过的机器上
+`~/.workbuddy` 不再是客户端实际在用的数据根——只看默认位置会把新凭据写到客户端不读的
+旧位置，切号静默失效。因此 `WbVariant::data_root()`（登录态读写、会话、统计、限额等所有
+派生路径）按「环境变量 → 检测缓存 → 默认家目录」解析，实现集中在
+`crates/wb-shift-core/src/modules/client_data_root.rs`：
+
+1. `WB_SHIFT_CN_DATA_ROOT` / `WB_SHIFT_AI_DATA_ROOT`：用户显式指认，最权威；
+2. `<store_root>/client_data_root.json`：从**运行中**客户端进程的 `--user-data-dir` 启动参数
+   反推数据根（Windows：Toolhelp 快照 + 读 PEB 命令行，毫秒级、不起子进程），由
+   `client_data_root::refresh_cache` 在 `auth_file::read_auth_file` 入口探测并落盘
+   （60 秒节流，**按档位独立**——一档的探测不挡另一档的窗口）——切号流程会先关客户端再写凭据，所以探测必须挂在「客户端必然还在」的
+   读取入口上；客户端没在跑时保留旧缓存，**绝不写负缓存**（判错的代价是凭据写到客户端
+   不读的位置）；
+3. 都没有 → `~/.workbuddy` / `~/.workbuddy-ai`（`data_root_at`），与无覆盖机制时逐字一致。
+
+单测构建（`cfg(test)`）与沙箱（`WB_SHIFT_HOME` 非空，含 `tauri dev` 默认沙箱）一律跳过
+进程探测；沙箱里验证覆盖链路用环境变量显式指认。`data_root_at(home)` 保持纯函数语义，
+注入式调用（如 `token_stats` 的沙箱断言）不受覆盖影响。
+
+**5.14 双根观察**（同文件的另一半职责）：客户端 5.14 的任务/AI 子系统按官方「存储路径」
+在另一份数据根跑（运行中进程带 `--user-data-dir=<存储根>\app`）。切号流程用同文件的
+观察与同步能力处理：`extra_auth_roots_from_running` 枚举附加根（要求根下已有本档位
+登录态文件、排除主根）→ `remember_extra_roots` / `known_extra_roots` 跨进程记忆 →
+重启客户端**前**把主根登录态（`auth_file::copy_primary_auth_to`）与目标账号任务快照
+（`sync_account_data_from_extra_roots`）同步进附加根 → `adopt_workspace_setting` 把
+官方存储设置合并回默认根 app-config（缺键会让客户端摇摆回主根读到空快照）→
+`clear_client_lockfiles` 清理强杀残留的单实例锁。观察只读进程命令行；同步只覆盖
+**已存在**的文件，绝不新建 auth 目录、不改 `.migrated` 迁移标记。
+
 ## Tauri 2 权限与安全边界
 
 权限按**实际窗口**最小化，capability 文件在 `src-tauri/capabilities/`：
@@ -576,7 +610,8 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
 | `crates/wb-shift-core/src/modules/notifications.rs` | 626 | 通知中心 | 托盘 / 系统通知的唯一写入口：分类、同账号去重窗口与容量裁剪共用同一份 notifications.json 读写与去重键。本轮新增「续期逾期」与「网关拒绝」两类通知，去重键与既有保活通知共用同一套 sha256 身份摘要（落盘不含账号 ID / 邮箱 / 令牌），实现与去重用例同文件才能对上键口径。 | 下一轮把去重键与容量裁剪抽到 notifications/dedupe.rs，写入与分类留本文件。 |
 | `crates/wb-shift-core/src/modules/credential_owner/gate.rs` | 1413 | 刷新所有权闸门 + owner 迁移 | 唯一 RT 闸门（role/owner/指纹/inflight 对账）、owner 状态迁移（OAuth/切号/导入/吊销/结果未知）、安全交接与宿主读模型共用同一份 `credential-owner.json` 语义：判定与迁移拆开就会出现「闸门放行、状态没迁移」的现场，而这正是旧版把 RT 重放出去的路径。 | R13 续：`note_live_rotated`（信封 live 已轮换 → 改判 official_client，阻止拿死票去刷）与 `claim_back_ownership`（切号遗留的 handoff_pending 在客户端已换人后收回）也留本文件，因为它们与闸门判定共用同一份 owner 迁移语义。0.10.3 再补「切回交接时那一代」：`note_switch_outcome` 对已验证交接的 previous 登记 adopt 后的指纹，`claim_back_for_switch` 只在 `official_client` + 指纹一致时收回（`handoff_pending` 仍拒绝，避免把未验证的旧 RT 写回）。0.10.4 补「登录态快照」：`note_handoff_snapshot` 把已存快照的 `handoff_pending` 改判 `official_client`，`switch_precondition_with_handoff` 放行快照切回；`claim_back_ownership` 对有可用快照的账号一律拒绝收回（旧明文副本不能再被拿去刷新）。下一轮把「宿主读模型（角色默认值 / ownership 快照 / 安全交接）」抽到 `credential_owner/view.rs`，判定与迁移留本文件。 |
 | `crates/wb-shift-core/src/modules/credential_owner/handoff.rs` | 633 | 客户端登录态快照交接 | 切走时原样保存 live 的 `account` + `auth` 子树（信封不解密），切回时按 uid / refresh 到期 / 退出标记 / 信封 keyId 四道校验后原样写回：采集、校验、合并写盘、消费删除必须同一文件，任何一道拆开都会让「校验通过但写回另一代」或「快照残留被重复恢复」重新出现，而这两件事都会把 12153 带回来。 | 快照目录 `credential-owner-handoffs/` 与 `credential-owner.json` 同级、本机私有；测试在本文件 `#[cfg(test)]`，用显式 `store_root` / `targets` 不碰真实账号。进一步膨胀时按「存储与校验」「写回与合并」拆成目录模块。 |
-| `crates/wb-shift-core/src/modules/switch/execute.rs` | 596 | 切号执行 | 关客户端、恢复会话写入、复制/同步/归档、写认证、拉起客户端是一条有序链：任一步的失败语义（阻断/回滚/继续）与「是否已改认证文件」必须同文件才能保证「报错说的话和盘上的状态一致」。0.10.4 在写回前插入「登录态快照采集」、写回时插入「快照恢复（失败必须中止，不得回退明文写回）」，顺序本身就是安全边界。 | 下一轮把「会话写入编排」与「凭据写回编排」拆成两个函数模块，`execute.rs` 只留状态机与错误文案。 |
+| `crates/wb-shift-core/src/modules/switch/execute.rs` | 666 | 切号执行 | 关客户端、恢复会话写入、复制/同步/归档、写认证、拉起客户端是一条有序链：任一步的失败语义（阻断/回滚/继续）与「是否已改认证文件」必须同文件才能保证「报错说的话和盘上的状态一致」。0.10.4 在写回前插入「登录态快照采集」、写回时插入「快照恢复（失败必须中止，不得回退明文写回）」，顺序本身就是安全边界。本轮新增「关进程沉降延迟 + 重启前双根同步」的编排（附加根枚举/记忆/设置合并/锁清理在 `client_data_root.rs`，登录态与任务快照同步实现在 `auth_file::copy_primary_auth_to` 与 `client_data_root::sync_account_data_from_extra_roots`），这里只保留它们与既有步骤的顺序关系（设置合并必须在 close 之前、同步必须在启动之前）。 | 下一轮把「会话写入编排」与「凭据写回编排」拆成两个函数模块，`execute.rs` 只留状态机与错误文案。 |
+| `crates/wb-shift-core/src/modules/client_data_root.rs` | 715 | 数据根三级覆盖 + 5.14 双根观察 | 两套职责共享同一组进程命令行解析纯函数（`user_data_dir_from_cmdline` / `user_data_dir_candidates`）与「客户端自己留下的痕迹才算」的存在性判据（`is_plausible_client_root` / `is_plausible_auth_root`）：拆开会让 `--user-data-dir` 的解析与校验出现第二份定义，而这里判错的代价是把凭据写到客户端不读的位置（#171 的静默失效）。覆盖链（env → 探测缓存 → 默认根）与观察同步（附加根枚举 / 记忆 / 快照恢复 / 设置合并 / 锁清理）的调用方是同一条切号链（`switch/execute.rs`）。 | 观察能力继续膨胀时按 `resolve`（env/cache/probe）与 `observe`（extra roots/memory/sync）拆目录模块，纯函数与判据抽 `client_data_root/shared.rs`。 |
 | `crates/wb-shift-core/src/modules/credential_owner/store.rs` | 775 | 四文件持久化 / 锁序 / 迁移 | `renewal-role.json`、`credential-owner.json`、per-account inflight marker、`refresh-gate-events.jsonl` 的原子写、跨进程锁、三态读取（缺失/损坏/已加载）与旧格式迁移必须共用同一套序列化与锁口径；拆开会让「读不懂的文件」在不同路径上被当成空表（丢证据）或被覆盖。 | 下一轮把角色与 owner 拆成 `store/{role,owner}.rs`，inflight marker 与事件环留在本文件/`events.rs`。 |
 | `crates/wb-shift-core/src/modules/limits/scan.rs` | 655 | 来源枚举 | 六个来源的**候选文件收窗**共用同一套判据（按文件 mtime 而非目录名收窗、字节级 BMH 粗筛、`MERGE_WINDOW_MS` 去重），这四件事互为前提：改任一处口径都会让「同一次 429」在另一个来源里重复或消失。第六轮加入「插件宿主多日志根 union + 插件目录过滤」后越过阈值。 | 下一轮把「插件宿主 agent 日志」（`agent_log_roots` / `agent_log_files` / `is_codebuddy_extension_dir` / `walk_agent_logs`）整体抽到 `limits/scan/agent.rs`，公共收窗与去重留在本文件。 |
 | `crates/wb-shift-core/src/modules/rate_limit_events/parse.rs` | 521 | hook 事件解析与归因 | hook payload → 限额事件的三条结构性判据（限额句子位置、消息长度、requestId 可解码）与「来源判定 / 账号归因」必须在一处：ISS-12 把 requestId 提成入账前置条件后，判据一旦分叉，「什么算真实 429」就会出现第二份定义（引用句被记成限流正是这么来的）；归因侧的 CLI 进程快照与 WorkBuddy 登录态兜底共用同一份 `QuotaEvent`。 | 下一轮把 CLI 归因（`attribute_cli`）抽到 `rate_limit_events/attribution/cli.rs`，本文件只留解析与 WorkBuddy 归因。 |
@@ -609,7 +644,7 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
 | `crates/wb-shift-core/src/modules/session/exec/write.rs` | 729 | 同步写入 | `classify_sync_body` 的三态（Ours / PreSync / PartialAppend）与 `apply_sync_body` 的 append/整写分支、`restore_sync_backup_body` 的截断恢复必须共用同一组长度与摘要判据：判成 PartialAppend 后写错位置就是半截正文，拆开会让「分类」与「写入」对同一现场给出不同答案。Q1 还在本文件挂了 `#[cfg(test)] q1_crash_pause` 三个注入点，测试与生产判据必须同文件才能证明注入点就在真实写入序列上。 | 下一轮把 `append_sync_tail` / `durable_copy_from_backup` 抽到 `session/exec/write/apply.rs`，`classify_sync_body` 与恢复入口留在本文件。 |
 | `crates/wb-shift-core/src/modules/session/tests/q1.rs` | 593 | 测试（大文件/崩溃注入） | Q1 的 1.98 GB P0/P1 基准、父进程拉起子进程的三点真实 kill（`before-seek` / `mid-tail` / `after-sync-all`）与逐行改写 parity 共用同一套 `Env` / 夹具造数与 `WB_SHIFT_Q1_*` 环境变量；拆开会让「基准用的写入路径」与「崩溃注入用的写入路径」分叉，而本轮正是靠两者同文件才发现 `tail_hasher` 未启动。影响仅测试，不改变生产行为。 | 下一轮按「parity / crash / bench」三组拆到 `session/tests/q1/{parity,crash,bench}.rs`，共享夹具先抽 `session/tests/q1/support.rs`。 |
 | `crates/wb-shift-core/src/modules/checkin/tests/window.rs` | 702 | 测试 | 签到的时间窗口、到点口径（跨日补签 / 只看今日 / 窗口外限量补签）与周期延迟三组规则互为前提，用例集中放置便于对照口径差异。 | 测试继续膨胀时按「窗口解析」「到点判定」「周期延迟」三组拆文件。 |
-| `crates/wb-shift-core/src/modules/variant.rs` | 1126 | 单一来源 | 档位（国内/国际）规则与路径的单一来源，刻意集中；拆开会让同一规则出现多个入口。issue #232 后「`domain` 能否判定档位」也在这里收口：`workbuddy.ai` 与 `codebuddy.ai` 的 apex / 子域都算国际版（导入第三方号池时 `domain` 是唯一线索），判据与用例必须同处一个文件才不会被复制成两份口径。R7-01 把「运行名」与「安装名」拆成两套口径（切号只认运行名、安装探测只认安装名）后 768→826；R13 T1.4 把**面向用户的档位中文标签**也收口成 `label()`（`oauth` 与 `relogin` 原先各写一份 match，同一句话可能在 Tauri 与 WebUI 里叫法不同）后 826→839，`as_str()`（持久化/接口取值）与 `label()`（给人看的话）分工写在方法注释里。issue #82 增加 `linux_process_exe_name()`（`workbuddy` / `workbuddy-ai` 精确可执行文件名）后 839→853，原 `linux_process_pattern()` 子串匹配降为遗留、不再进入进程识别路径。本轮为国内版 5.13 登录态迁移补上「旧位置 / 新位置（`<data_root>/auth`）/ 写回候选集」三组判据与四个用例（853→990）。合并后复核收紧写回判据：迁移判据改为「新文件 / `.migrated` 标记 / 新目录」三条任一成立，并删掉「两份都不存在就两份都写」的分支——那条分支会在旧版客户端机器上建出新目录，使下一次切号被误判为已迁移、只写新位置，老版本从第二次起静默失效；同时不把「同名目录存在」当迁移判据，避免误判（990→1066）。国际版 5.13.4 同样把登录态迁到 `<data_root>/auth/` 后，判别据扩展到两档位并补对应三平台单测（1067→1116）。补 `legacy_public_auth_dir()`（旧登录态目录，供 IDE 扩展宿主登录态文件定位复用）后 1116→1126。 | 保持单文件；新增档位时只在这里扩展。 |
+| `crates/wb-shift-core/src/modules/variant.rs` | 1215 | 单一来源 | 档位（国内/国际）规则与路径的单一来源，刻意集中；拆开会让同一规则出现多个入口。issue #232 后「`domain` 能否判定档位」也在这里收口：`workbuddy.ai` 与 `codebuddy.ai` 的 apex / 子域都算国际版（导入第三方号池时 `domain` 是唯一线索），判据与用例必须同处一个文件才不会被复制成两份口径。R7-01 把「运行名」与「安装名」拆成两套口径（切号只认运行名、安装探测只认安装名）后 768→826；R13 T1.4 把**面向用户的档位中文标签**也收口成 `label()`（`oauth` 与 `relogin` 原先各写一份 match，同一句话可能在 Tauri 与 WebUI 里叫法不同）后 826→839，`as_str()`（持久化/接口取值）与 `label()`（给人看的话）分工写在方法注释里。issue #82 增加 `linux_process_exe_name()`（`workbuddy` / `workbuddy-ai` 精确可执行文件名）后 839→853，原 `linux_process_pattern()` 子串匹配降为遗留、不再进入进程识别路径。本轮为国内版 5.13 登录态迁移补上「旧位置 / 新位置（`<data_root>/auth`）/ 写回候选集」三组判据与四个用例（853→990）。合并后复核收紧写回判据：迁移判据改为「新文件 / `.migrated` 标记 / 新目录」三条任一成立，并删掉「两份都不存在就两份都写」的分支——那条分支会在旧版客户端机器上建出新目录，使下一次切号被误判为已迁移、只写新位置，老版本从第二次起静默失效；同时不把「同名目录存在」当迁移判据，避免误判（990→1066）。2026-12-22 数据根覆盖（本地）：国内版客户端支持把数据根迁到自定义目录（Electron userData = `<数据根>\app`），`data_root()` / 登录态读写改为覆盖感知（环境变量 → `client_data_root` 检测缓存 → 默认家目录，见「客户端数据根覆盖」小节），新增 `_in` 系列与 `effective_data_root`，`_at` 系列降为单测锚点（1065→1102）。2026-12-25 国际版迁移（官方 #152/#141 与本地修复同源合入）：`WorkBuddyAI-app.exe` 补进进程映像名（运行判定/切号关进程/数据根探测对国际版生效），登录态迁移判定两档位共用同一套判据并补三平台用例；新增 `legacy_public_auth_dir()`（旧登录态目录，供 IDE 扩展宿主登录态文件定位复用）；`_at` 系列保持单测锚点、生产走覆盖感知 `_in`（1102→1171）。2026-12-29 登录态形状修正（本地排查「切号后任务列表为空」）：新增 `workbuddy_domain()` / `client_domain_for()`——账号库快照可能带 CodeBuddy 扩展导入的 `www.codebuddy.{cn,ai}`，客户端自己只写产品域，写回前统一规范化（企业自建域透传）（1171→1211）。 | 保持单文件；新增档位时只在这里扩展。 |
 | `crates/wb-shift-core/src/modules/session_link/tests/sync_decision.rs` | 755 | 测试 | 同步判定测试分组（含「只差末条归一签名算一致」的五条纯函数用例）。 | 保留。 |
 | `crates/companion-core/tests/custom.rs` | 541 | 测试 | 自定义集成集成测试，整体随上游迁移。 | 保留。 |
 | `crates/wb-shift-core/src/modules/session/copy/migrate.rs` | 659 | 会话迁移 | issue #59 的主动迁移：资格判定（同档 / `transport=local` 逐字可读 / 行仍归源账号 / 正文严格可读 / 空间不与他人共享 / 无未完成同源操作）、单事务改归属（`UPDATE ... WHERE id AND user_id`，受影响行数必须为 1）、关联组改写（源成员 supersede、目标成员 active）与中断恢复共用同一批常量与判定函数。判定与执行必须读同一份代码，否则会出现「预览说能迁、执行却拒绝」；恢复口径（只看会话行归属）也只能与写入口径同文件对照。文件头部有完整的不变量说明（正文/附件/账本原地不动，唯一写入是一个 SQLite 事务）。 | 下一轮把「资格判定 + 原因码」（`MigrationCheck` / `transport_of` / `space_shared_with_others` / 各 `MIGRATE_*` 常量）抽到 `copy/migrate_check.rs`，本文件只留执行、关联改写与恢复。 |
@@ -617,6 +652,7 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
 | `crates/wb-shift-core/src/modules/session/tests/copy_preview_migrate.rs` | 557 | 测试 | issue #59 的验收用例分组：预览四态（首次 / 再次 / 返回 / 第三账号 / 同内容未关联 / 已分歧 / 成员失效）、迁移 happy path（原 id + 正文逐字 + 源不再显示 + 组关系）、两种中断注入（事务前 / 提交后）与恢复收敛、以及禁用原因码（老库无 `transport` 列 / 云端行）。这些用例共用 `tests/mod.rs` 的 `Env` 夹具与 `migratable_env`，拆开就要把 `CopyContext` 构造与注入点复制到每个文件。 | 测试继续膨胀时按「预览四态」「迁移执行」「迁移恢复」拆三组；当前保留。 |
 | `crates/wb-shift-server/src/api/tests.rs` | 851 | 测试 | api 层边界测试集中在一个文件（SPA 回退 / Host 边界与 `WB_SHIFT_ALLOWED_HOSTS` 白名单 / Origin 口径选择 `origin_policy` / 请求体 DTO 契约 / 切换运行标记 / 清理接口的破坏性默认 / 批量删除的空批语义），共享 `router_request`、`post_json`、`router_status` 三个 helper，按域拆文件会把它们复制到每个子文件。 | 保留；边界层测试再显著膨胀时，先把三个 helper 抽到 `api/tests/support.rs` 再按域拆。 2026-12-24 新增登录页准备 DTO 与路由边界用例后 794→851。 |
 | `crates/wb-shift-core/src/modules/auth_file/tests/sync.rs` | 508 | 测试 | 凭据写入互斥（issue #202：抢锁失败零写入、磁盘更新时放弃写回且文件逐字节不变）、`lastLogin` 归一与多目标写回三组用例共用同一套 `TempCredentialDir` / `account_record` 夹具；拆开要复制夹具，而「放弃写回时一个字节都不许动」这类断言必须与写回实现同文件对照。 | 测试继续膨胀时按「锁与新鲜度」「lastLogin 归一」「多目标写回」三组拆。 |
+| `crates/wb-shift-core/src/modules/auth_file/tests/read.rs` | 524 | 测试 | 导出 / 导入两组用例共用 `export_fixture` / `TempAuthDir` 夹具：`lastRefreshTime` 的保留/归一/回退口径、加密信封原样写回、`auth.domain` 客户端域规范化（2026-12-29 新增，524 行）必须与 `build_auth_obj` 同文件逐字段对照，拆开会让「官方不变式 `lastRefreshTime + expiresIn*1000 ≈ expiresAt`」的断言散到多处。 | 继续膨胀时按「导入」「导出（lastRefreshTime）」「导出（domain / 信封）」三组拆。 |
 | `crates/wb-shift-core/src/modules/credential_owner/tests.rs` | 676 | 测试 | 闸门矩阵（role/owner/指纹/inflight）、切号种子串号、已验证交接的指纹登记与 `claim_back_for_switch` 收回、0.10.4 的 `note_handoff_snapshot` 放行/吊销粘性共用同一套 `Sandbox` / `seed` 夹具：这些断言守的正是「谁能发 RT、哪一代能写回」，夹具拆开就会让两处各自算指纹。 | 测试继续膨胀时按「闸门矩阵」「owner 迁移（切号/导入/吊销/接回）」两组拆。 |
 | `crates/wb-shift-core/src/modules/session_groups/tests/plugin_liveness.rs` | 984 | 测试 | 插件 / IDE 的存活判定主题测试组（会话目录证据、空工作区分母、`Partial` 判不了时清理入口的 `pruneBlocked`、隐藏集合 ≡ 清理集合、客户端与档位隔离、**新版会话库的三态存活判定**），共用 `tests/editor.rs` 的 `TempStore` 造数夹具；按主题分组而非按行数拆分。本轮从 823 涨到 931：审计 F5 修掉「正文瞬时读不到被交回旧索引 → 纯新库会话必然缺席 → 判成 `Gone`」后补了 3 条用例（库里该行 + 正文半截 → `Unknown`、行在 → `Alive`、行不在 → 仍按索引判 `Gone`），它们必须与另外几条「隐藏集合 ≡ 清理集合」的用例同文件，才能一眼对上「哪些态会阻塞清理」。 | 继续膨胀时把 `pruneBlocked` 相关用例拆到 `tests/prune_blocked.rs`，新库三态用例拆到 `tests/db_liveness.rs`。 |
 | `crates/wb-shift-core/src/modules/session_groups/view.rs` | 2708 | 视图装配 | 列表/详情/卡片载荷共用一份成员快照与判定矩阵；拆开会让「同一份摘要口径」跨文件传递，先保持单文件。列表的存活过滤按客户端分派（WorkBuddy 读库、插件/IDE 走 `liveness`），与清理共用同一份组级汇总。本轮为「组徽标能不能被测试」抽出 `detail_at`（显式注入关联存储根 + 成员路径解析器 `PayloadContext`）：判定、聚合与徽标合成必须仍与生产同一份实现，否则「纯函数测到了、真实载荷没接上」的缺口会重演。跨组批量同步需要的 `behindMemberCount` 也从同一份判定矩阵派生（issue #231：前端据此显示「同步 N 个待同步组」并汇总副本数），不再单独数一遍成员状态。R11-B 的列表性能改造也落在这一层：成员正文路径改用一次扫描的 `session::ProjectIndex`（替代逐成员遍历 `projects/` 及其所有工作区），组矩阵的基线读取改走 `session_link::BaselineMemo`（同一份基线在一次装配里只读一次）。两者都只是「同一份口径换一种取法」，判定与遮蔽口径未变，因此仍保持单文件。 | 继续增长时把卡片载荷装配（`group_payload`）与共用口径（`member_snapshot`/`summary_text`）按职责再拆；`detail`/`detail_at` 的转发关系保持单文件。 |
@@ -644,6 +680,7 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
 | `crates/wb-shift-core/src/modules/session_groups/tests/graph.rs` | 737 | 测试 | 摘要口径（注入块剥离、包装标签拆解、工具载荷过滤、按项目分组的时间/摘要装配）的回归用例集中在同一份造数夹具上，`TempStore` 与 `view.rs` 的沙箱同源；按行数再拆只会把「同一份正文造数」复制成两份。R13 增加一条不变式用例（正文读不出的副本 ⇒ 没有安全来源 ⇒ 组摘要落 `unknown` 而非 `latest`，issue #62 的「组徽标会不会说谎」），它必须与 `aggregate_group_state` 的其它聚合用例同文件才看得出互斥关系（626 → 686）。 本轮复核补一条「流式事实与整份读取等价」用例，净增至 737。 | 继续膨胀时把「excerpt 文本清理」的纯函数用例拆到 `tests/excerpt.rs`。 |
 | `crates/wb-shift-core/src/modules/session_groups/members.rs` | 712 | 成员操作 | 成员增删与组一致性校验共用同一份成员快照（`member_snapshot`），拆开会让校验与写入读到不同版本。R11 加入批量删除（`delete_groups` / `DeleteGroupsOutcome`）：它必须与单个 `delete_group` 共用同一个 `delete_group_in` 与同一套「不存在」语义，否则两个入口会给出不同结论。 | 下次改成员语义时把「校验」与「落盘」按职责拆开；批量入口膨胀时拆成 `members/batch.rs`，`delete_group_in` 留在原位。 |
 | `crates/wb-shift-core/src/modules/session_groups/sync_all.rs` | 549 | 跨组批量 | 跨组安全批量同步的「计划 + 编排 + 回执」共用同一份成功/失败/未执行语义：`plan_from_detail`（谁能进批量）、`prepare_target`（写前复核）、`run_prepared_with`（目标级/批次级失败分档）与 `push_entry`（回执槽位）拆开会让「哪一类问题进 `skipped` / `errors` / `notAttempted`」跨文件传递。R13 加了两处（issue #62 可见性）：`unverifiable` 原因码（组内无 `behind` 但有判不了先后的副本，判据不变）与 `Ready.unverifiable`（混合组里判不了的成员逐条进 `skipped`，不再静默消失），因此越过阈值（468 → 533）。 | 下一轮把「组计划」与「回执口径」抽到 `session_groups/sync_all/{plan,report}.rs`，执行编排留在 `sync_all.rs`。 |
+| `crates/wb-shift-core/src/modules/auth_file/sync.rs` | 514 | 凭据写回与互斥 | `credentials.lock` 的锁序（切号/刷新两侧口径不同）、快照新鲜度校验、多目标写回（5.14 双根架构下主根+存储根一起写）与幂等同步共用同一组锁内/锁外流程：拆开会让「哪些目标被写过、失败怎么回滚」出现第二份口径。2026-12-30 双根同步改为 `copy_primary_auth_to`（单根幂等复制）后 517→514。 | 双根同步判据继续膨胀时拆出 `auth_file/extra_roots.rs`，锁与校验留本文件。 |
 | `crates/wb-shift-core/src/modules/session_groups/sync.rs` | 817 | 配对 | 配对算法与失败回滚共用同一事务状态；第三轮加入 JetBrains 一致性守卫后超过阈值。R13 两笔改动叠在同一文件：① `sync_pair` 上方补写第 9 节四项登记注释（8 个参数是 Tauri/HTTP 两个宿主逐字段对齐的请求面）；② 新增失败作用域 `PairSyncFailure` / `SyncFailureScope`，把「单目标失败」与「批次级失败」分开——写入路径只能有一份，作用域与写入必须同文件，否则两套判据会分叉（issue #62 的单目标失败中断整批就出在这条边界上）。R13 再补一笔：`recoveryKind` 在聚合层只做**原样透传**（`pair_sync_report` / `carry_recovery_kind`），`blocking` 优先的合并规则与单对报告的字段重整必须与 `run_pair_sync` 同文件——判定只在 `session::run::recovery_report_fields` 一处，聚合层重算就会分叉出第二套口径。| 下一轮把「配对判定」抽成纯函数文件，回滚与作用域保持原位。 |
 | `crates/wb-shift-core/src/modules/session_groups/tests/jetbrains.rs` | 839 | 测试 | JetBrains 组同步/守卫用例，共用 `tests/editor.rs` 的造数夹具。 | 继续膨胀时按「守卫拒绝」「同步执行」拆两组。 |
 | `crates/wb-shift-core/src/modules/token_stats/ide.rs` | 564 | 流式解码 | IDE 三个客户端共用同一套扫描/分组/去重流水线，`OriginView` 注入与跨来源指纹共享都要在同一遍遍历里完成；拆开会让两条路径的归属口径分叉。 | 下一轮把「按客户端收窄扫描根」抽到 `token_stats/ide_roots.rs`。 |

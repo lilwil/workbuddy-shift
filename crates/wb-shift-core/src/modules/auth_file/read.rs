@@ -4,7 +4,12 @@ use super::sync::*;
 use super::*;
 
 /// 读取认证文件 JSON；不存在或解析失败返回 None。
+///
+/// 读之前先做一次客户端数据根探测（`client_data_root::refresh_cache`，60 秒节流）：
+/// 切号 / 保活 / 页头状态都会经过这里，保证「关进程之前」覆盖缓存已经落好——
+/// 切号流程一旦关掉客户端，探测就没有输入了（见 `client_data_root` 模块文档）。
 pub fn read_auth_file(variant: WbVariant) -> Option<Value> {
+    crate::modules::client_data_root::refresh_cache(variant);
     read_auth_file_at(&variant.auth_file_path())
 }
 
@@ -115,8 +120,10 @@ pub(super) fn normalize_refresh_ts(value: &Value, now: i64) -> Option<i64> {
 ///   `auth_raw.auth.lastRefreshTime` 两种结构都要认（导入时 `auth_raw` 存的是
 ///   完整认证文件根，历史版本两种都出现过）。
 ///
-/// 两者都不可用时写 `0`：宁可让客户端认为「不知道上次刷新时刻」，也不要用导出时刻或
-/// `createdAt` 兜底制造一个假的刷新记录。
+/// 两者都不可用时返回 0，由 [`build_auth_obj`] 以导出锚点落盘（**不写 0**）：官方不变式
+/// `lastRefreshTime + expiresIn*1000 ≈ expiresAt` 里写 0 会把过期时刻算成 1970 年，
+/// 客户端据此把会话判成已过期（2026-12-29 排查「切号后任务列表为空、重新登录才恢复」
+/// 时实证）。宁可让客户端认为「刚刚刷新过」，也不要给它一个必然提前过期的算式。
 pub(super) fn export_last_refresh_time(acc: &Value, now: i64) -> i64 {
     let raw = acc.get("auth_raw");
     let recorded_flat = raw
@@ -186,12 +193,28 @@ pub fn build_auth_obj(acc: &Value) -> Value {
         secret_value(acc, "refresh_token").unwrap_or_else(|| json!("")),
     );
     obj.insert("tokenType".to_string(), token_type.into());
+    // 域规范化：快照可能带着 CodeBuddy 扩展导入的 `www.codebuddy.{cn,ai}`，客户端自己
+    // 从不写这个域（2026-12-29 实证 5.13.x 两档位都写产品域）；切号写回统一成客户端的域。
+    // 域的来源优先 auth_raw 内层（登录态文件的真实形状），账号顶层兜底。
+    let imported_domain = obj
+        .get("domain")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| get_str(acc, "domain"))
+        .unwrap_or_default();
     obj.insert(
         "domain".to_string(),
-        get_str(acc, "domain").unwrap_or_default().into(),
+        json!(crate::modules::variant::client_domain_for(
+            &imported_domain,
+            WbVariant::from_account(acc),
+        )),
     );
-    // 写真实刷新时刻（未知写 0），不能写导出时刻：见 export_last_refresh_time。
-    obj.insert("lastRefreshTime".to_string(), json!(last_refresh_time));
+    // 写真实刷新时刻；未知/非法时写导出锚点而不是 0——官方不变式是
+    // `lastRefreshTime + expiresIn*1000 ≈ expiresAt`（见 duration_anchor 的注释），写 0
+    // 会让客户端把过期时刻算成 1970 年、把会话判成已过期（2026-12-29 排查「切号后任务
+    // 列表为空、重新登录才恢复」时实证：客户端自己写的文件永远带真实时刻）。
+    // 已记录值原样保留，不受此回退影响。
+    obj.insert("lastRefreshTime".to_string(), json!(duration_anchor));
     setdefault(
         &mut obj,
         "scope",
